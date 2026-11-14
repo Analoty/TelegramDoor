@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { Person, Settings } from '../shared/types';
 import type { Env, Link, Message, TgUser } from './types';
-import { messageKind, now } from './security';
+import { mediaUniqueIds, messageKind, messageText, now } from './security';
 
 export const settingsSchema = z.object({
   verification: z.enum(['native', 'turnstile']),
@@ -94,7 +94,7 @@ export async function logEvent(
     id?: string;
   },
 ): Promise<void> {
-  const text = data.content ?? data.message?.text ?? data.message?.caption ?? '';
+  const text = data.content ?? (data.message ? messageText(data.message) : '');
   await env.DB.prepare(
     `INSERT OR IGNORE INTO events(id,created_at,user_id,direction,status,reason,message_type,content,message_id,detail)
     VALUES(?,?,?,?,?,?,?,?,?,?)`,
@@ -112,6 +112,38 @@ export async function logEvent(
       (data.detail || '').slice(0, 1000),
     )
     .run();
+}
+export async function blockMedia(env: Env, message: Message, sourceUser = ''): Promise<number> {
+  const ids = mediaUniqueIds(message);
+  if (!ids.length) return 0;
+  const kind = messageKind(message as unknown as Record<string, unknown>);
+  await env.DB.batch(
+    ids.map((id) =>
+      env.DB.prepare(
+        'INSERT OR IGNORE INTO blocked_media(file_unique_id,kind,source_user,created_at) VALUES(?,?,?,?)',
+      ).bind(id, kind, sourceUser, now()),
+    ),
+  );
+  return ids.length;
+}
+export async function unblockMedia(env: Env, message: Message): Promise<number> {
+  const ids = mediaUniqueIds(message);
+  if (!ids.length) return 0;
+  await env.DB.batch(
+    ids.map((id) => env.DB.prepare('DELETE FROM blocked_media WHERE file_unique_id=?').bind(id)),
+  );
+  return ids.length;
+}
+export async function isBlockedMedia(env: Env, message: Message): Promise<boolean> {
+  const ids = mediaUniqueIds(message);
+  if (!ids.length) return false;
+  const placeholders = ids.map(() => '?').join(',');
+  const row = await env.DB.prepare(
+    `SELECT file_unique_id FROM blocked_media WHERE file_unique_id IN (${placeholders}) LIMIT 1`,
+  )
+    .bind(...ids)
+    .first();
+  return !!row;
 }
 export async function findLink(env: Env, chat: string, message: number): Promise<Link | null> {
   return env.DB.prepare(

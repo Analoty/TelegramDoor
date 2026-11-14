@@ -1,39 +1,78 @@
 import { reactionEmoji } from '../shared/types';
 import type { Person } from '../shared/types';
 import type { BotContext, Callback, Env, Link, Message, Update } from './types';
-import { isBanned, messageKind, now, validUserId } from './security';
 import {
+  hasUrlButton,
+  isBanned,
+  isForwarded,
+  mediaUniqueIds,
+  messageKind,
+  messageText,
+  now,
+  validUserId,
+} from './security';
+import {
+  blockMedia,
   changeUser,
   findLink,
   getSettings,
   getUser,
+  isBlockedMedia,
   logEvent,
   setValue,
   takeRate,
   touchUser,
+  unblockMedia,
 } from './store';
 import { issueChallenge, nativeVerify, updateChallengeMessage } from './verification';
 import { sendText, telegram, TelegramError } from './telegram';
 
-const help = `TelegramDoor 使用说明\n\n引用机器人转发给你的访客消息，输入回复，即可发给对应访客。未引用访客消息的普通消息会被静默忽略；命令照常处理。\n\n/ban [用户ID] [1h/1d/7d] [原因] — 封禁（可回复消息）\n/unban [用户ID] — 解封\n/trust [用户ID] — 加入白名单\n/untrust [用户ID] — 移出白名单\n/reset [用户ID] — 要求重新验证\n/who [用户ID] — 查看用户\n/react 👍 — 回复消息添加回应\n/react clear — 撤销回应\n/stats — 最近24小时统计\n/pause — 暂停接收\n/resume — 恢复接收\n\n双方都可引用消息发送 /react 表情。私聊长按产生的原生表情事件不会推送给机器人，无法自动同步。`;
+const help = `TelegramDoor 使用说明\n\n引用机器人转发给你的访客消息，输入回复，即可发给对应访客。未引用访客消息的普通消息会被静默忽略；命令照常处理。\n\n/ban [用户ID] [1h/1d/7d] [原因] — 封禁（可回复消息）\n/unban [用户ID] — 解封\n/trust [用户ID] — 加入白名单\n/untrust [用户ID] — 移出白名单\n/reset [用户ID] — 要求重新验证\n/who [用户ID] — 查看用户\n/blockmedia — 回复一条访客媒体消息，拉黑它的文件指纹（同一文件换号重发也会被拦；回复媒体消息发送 /ban 时会自动附带拉黑）\n/unblockmedia — 回复一条媒体消息，撤销它的文件指纹拉黑\n/react 👍 — 回复消息添加回应\n/react clear — 撤销回应\n/stats — 最近24小时统计\n/pause — 暂停接收\n/resume — 恢复接收\n\n双方都可引用消息发送 /react 表情。私聊长按产生的原生表情事件不会推送给机器人，无法自动同步。`;
 
 function counterpart(link: Link, chat: string): { chat: string; message: number } {
   return link.source_chat === chat
     ? { chat: link.target_chat, message: link.target_message }
     : { chat: link.source_chat, message: link.source_message };
 }
-export function filterContent(ctx: BotContext, user: Person, message: Message): string | null {
+export async function filterContent(
+  ctx: BotContext,
+  user: Person,
+  message: Message,
+): Promise<string | null> {
   if (isBanned(user)) return 'banned';
   if (ctx.settings.paused) return 'paused';
   if (user.trusted) return null;
   if (user.cooldown_until > now()) return 'cooldown';
   if (user.verified_until <= now()) return 'unverified';
-  const text = `${message.text || ''}\n${message.caption || ''}`;
-  const entities = [...(message.entities || []), ...(message.caption_entities || [])];
+  // messageText also covers checklist title/tasks, whose wording never
+  // appears in text/caption.
+  const text = messageText(message);
+  const entities = [
+    ...(message.entities || []),
+    ...(message.caption_entities || []),
+    ...(message.checklist?.title_entities || []),
+    ...(message.checklist?.tasks || []).flatMap((task) => task.text_entities || []),
+  ];
+  const buttons = (message.reply_markup?.inline_keyboard || []).flat();
+  const buttonText = buttons.map((b) => `${b.text || ''} ${b.url || ''}`).join('\n');
+  // A human typing in a private chat cannot attach an inline URL button; only
+  // a bot-made post (e.g. via @PostBot) carries one, and it is the ad's
+  // contact link. Block it regardless of the blockLinks setting.
+  if (hasUrlButton(message)) return 'url_button';
+  // Media whose wording lives inside the file (image ads, posters) cannot be
+  // keyword-scanned. A forwarded media message is a ready-made post being
+  // redistributed, not a visitor's own message, so it is blocked as a class.
+  if (
+    isForwarded(message) &&
+    ['photo', 'video', 'animation', 'document', 'audio', 'voice', 'video_note', 'sticker'].includes(
+      messageKind(message),
+    )
+  )
+    return 'forwarded_media';
   if (
     ctx.settings.blockLinks &&
     (/(?:https?:\/\/|www\.|t\.me\/|telegram\.me\/|(?:[a-z0-9-]+\.)+(?:com|net|org|io|xyz|cn|top)\b)/i.test(
-      text,
+      `${text}\n${buttonText}`,
     ) ||
       entities.some((e) => e.type === 'url' || e.type === 'text_link'))
   )
@@ -42,13 +81,16 @@ export function filterContent(ctx: BotContext, user: Person, message: Message): 
     .filter((e) => e.type === 'text_link')
     .map((e) => String(e.url || ''))
     .join('\n');
-  const normalized = `${text}\n${hiddenUrls}`.normalize('NFKC').toLocaleLowerCase();
+  const normalized = `${text}\n${hiddenUrls}\n${buttonText}`.normalize('NFKC').toLocaleLowerCase();
   if (
     ctx.settings.keywords.some((word) =>
       normalized.includes(word.normalize('NFKC').toLocaleLowerCase()),
     )
   )
     return 'keyword';
+  // Exact-file blacklist: the same image/video/document resent by a new
+  // account still carries the same file_unique_id values.
+  if (await isBlockedMedia(ctx.env, message)) return 'blocked_media';
   return null;
 }
 async function blocked(
@@ -74,6 +116,9 @@ async function blocked(
       rate_limit: '消息发送太快了，请稍后再试。',
       links: '当前不接受包含链接的留言。',
       keyword: '这条留言未通过过滤，请调整内容后重试。',
+      url_button: '这条留言未通过过滤，请调整内容后重试。',
+      forwarded_media: '这条留言未通过过滤，请调整内容后重试。',
+      blocked_media: '这条留言未通过过滤，请调整内容后重试。',
       cooldown: '验证尝试过多，请稍后重新验证。',
     };
     await sendText(ctx.env, user.id, notices[reason] || '这条留言暂时无法送达。');
@@ -194,6 +239,32 @@ async function ownerCommand(ctx: BotContext, message: Message): Promise<boolean>
     await reactionCommand(ctx, message, args);
     return true;
   }
+  if (command === '/blockmedia' || command === '/unblockmedia') {
+    const target = message.reply_to_message;
+    if (!target || !mediaUniqueIds(target).length) {
+      await sendText(env, env.OWNER_ID, '请回复一条带图片、视频或文件的访客消息，再发送这个命令。');
+      return true;
+    }
+    const mediaLink = await findLink(env, env.OWNER_ID, target.message_id);
+    const count =
+      command === '/blockmedia'
+        ? await blockMedia(env, target, mediaLink?.user_id || '')
+        : await unblockMedia(env, target);
+    await logEvent(env, {
+      user: mediaLink?.user_id,
+      status: 'action',
+      reason: command === '/blockmedia' ? 'block_media' : 'unblock_media',
+      detail: `${count} 个媒体指纹`,
+    });
+    await sendText(
+      env,
+      env.OWNER_ID,
+      command === '/blockmedia'
+        ? `已拉黑这条消息的 ${count} 个媒体指纹，同一文件换号重发会被拦截。`
+        : `已撤销这条消息的 ${count} 个媒体指纹拉黑。`,
+    );
+    return true;
+  }
   const link = message.reply_to_message
     ? await findLink(env, env.OWNER_ID, message.reply_to_message.message_id)
     : null;
@@ -228,10 +299,25 @@ async function ownerCommand(ctx: BotContext, message: Message): Promise<boolean>
   }
   const action = command.slice(1) as 'ban' | 'unban' | 'trust' | 'untrust' | 'reset';
   const success = await changeUser(env, id, action, args.join(' '), duration);
+  let note = '';
+  // Banning by replying to a delivered media message also blacklists that
+  // file, so the same ad cannot simply come back from a fresh account.
+  if (success && command === '/ban' && message.reply_to_message) {
+    const count = await blockMedia(env, message.reply_to_message, id);
+    if (count) {
+      note = `\n已同时拉黑被回复消息的 ${count} 个媒体指纹，同一文件换号重发会被拦截；误伤可回复该消息发送 /unblockmedia 撤销。`;
+      await logEvent(env, {
+        user: id,
+        status: 'action',
+        reason: 'block_media',
+        detail: `${count} 个媒体指纹`,
+      });
+    }
+  }
   await sendText(
     env,
     env.OWNER_ID,
-    success ? await describeUser(env, id) : '操作未执行：用户不存在或目标是管理员。',
+    success ? `${await describeUser(env, id)}${note}` : '操作未执行：用户不存在或目标是管理员。',
   );
   return true;
 }
@@ -269,9 +355,9 @@ async function callback(ctx: BotContext, query: Callback): Promise<void> {
       await react(ctx, chatId, link, emoji);
       response = emoji ? `已回应 ${emoji}` : '已撤销回应';
     } else if (userId === env.OWNER_ID && data[0] === 'ban' && validUserId(data[1] || '')) {
-      response = (await changeUser(env, data[1], 'ban', '通过消息按钮封禁'))
-        ? '已封禁，不再接收该用户消息'
-        : '未找到用户';
+      const banned = await changeUser(env, data[1], 'ban', '通过消息按钮封禁');
+      if (banned && query.message) await blockMedia(env, query.message, data[1]);
+      response = banned ? '已封禁，不再接收该用户消息' : '未找到用户';
     } else if (userId === env.OWNER_ID && data[0] === 'who' && validUserId(data[1] || '')) {
       await sendText(env, env.OWNER_ID, await describeUser(env, data[1]));
       response = '用户信息已发送';
@@ -456,7 +542,7 @@ export async function handleUpdate(env: Env, update: Update, origin: string): Pr
       else await issueChallenge(ctx, user);
       return;
     }
-    const reason = filterContent(ctx, user, message);
+    const reason = await filterContent(ctx, user, message);
     if (reason) {
       await blocked(ctx, user, message, reason, update.update_id);
       return;

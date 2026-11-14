@@ -860,6 +860,99 @@ describe('verification and anti-spam', () => {
     await webhook({ message: msg(userId, 'SPAM https://example.com') });
     expect(calls.some((c) => c.method === 'forwardMessage')).toBe(true);
   });
+  it('blocks checklist ads, URL-button posts, forwarded media and blacklisted files', async () => {
+    await verified();
+    await verified('100002');
+    await config({ keywords: ['引流'] });
+    // Checklist wording lives outside text/caption but must still be scanned.
+    await webhook({
+      message: msg(userId, '', undefined, {
+        text: undefined,
+        checklist: {
+          title: 'Tg群发软件',
+          tasks: [{ id: 1, text: 'tg引流行业交流' }],
+        },
+      }),
+    });
+    // A @PostBot-style post: ad wording inside the image, contact in a URL button.
+    await webhook({
+      message: msg(userId, '', undefined, {
+        text: undefined,
+        photo: [{ file_id: 'ad-small', file_unique_id: 'uniq-ad-small' }],
+        reply_markup: {
+          inline_keyboard: [[{ text: '联系技术', url: 'https://t.me/example' }]],
+        },
+      }),
+    });
+    // Forwarded media is a ready-made post, not the visitor's own message.
+    await webhook({
+      message: msg(userId, '', undefined, {
+        text: undefined,
+        photo: [{ file_id: 'fwd', file_unique_id: 'uniq-fwd' }],
+        forward_origin: { type: 'channel' },
+        forward_date: 1760000000,
+      }),
+    });
+    expect(calls.some((c) => c.method === 'forwardMessage' || c.method === 'copyMessage')).toBe(
+      false,
+    );
+    // A photo sent directly is still delivered.
+    const photo = msg(userId, '', undefined, {
+      text: undefined,
+      caption: '你好，看看这个',
+      photo: [
+        { file_id: 'spam-small', file_unique_id: 'uniq-spam-small' },
+        { file_id: 'spam-large', file_unique_id: 'uniq-spam-large' },
+      ],
+    });
+    await webhook({ message: photo });
+    expect(calls.filter((c) => c.method === 'forwardMessage')).toHaveLength(1);
+    const link = (await env.DB.prepare('SELECT * FROM message_links WHERE source_message=?')
+      .bind(photo.message_id)
+      .first<Link>())!;
+    // Banning by replying to that photo also blacklists its file fingerprints.
+    await webhook({
+      message: msg(env.OWNER_ID, '/ban 广告', undefined, {
+        reply_to_message: msg(env.OWNER_ID, '', link.target_message, {
+          text: undefined,
+          photo: [
+            { file_id: 'spam-small', file_unique_id: 'uniq-spam-small' },
+            { file_id: 'spam-large', file_unique_id: 'uniq-spam-large' },
+          ],
+        }),
+      }),
+    });
+    expect(
+      await env.DB.prepare('SELECT file_unique_id FROM blocked_media ORDER BY file_unique_id')
+        .all()
+        .then((r) => r.results.map((row) => (row as { file_unique_id: string }).file_unique_id)),
+    ).toEqual(['uniq-spam-large', 'uniq-spam-small']);
+    // The same file from a different, verified account is now blocked too.
+    calls = [];
+    await webhook({
+      message: msg('100002', '', undefined, {
+        text: undefined,
+        photo: [{ file_id: 'resent', file_unique_id: 'uniq-spam-large' }],
+      }),
+    });
+    expect(calls.some((c) => c.method === 'forwardMessage')).toBe(false);
+    // /unblockmedia on the same delivered photo lifts the fingerprint ban.
+    await webhook({
+      message: msg(env.OWNER_ID, '/unblockmedia', undefined, {
+        reply_to_message: msg(env.OWNER_ID, '', link.target_message, {
+          text: undefined,
+          photo: [{ file_id: 'spam-large', file_unique_id: 'uniq-spam-large' }],
+        }),
+      }),
+    });
+    await webhook({
+      message: msg('100002', '', undefined, {
+        text: undefined,
+        photo: [{ file_id: 'resent-again', file_unique_id: 'uniq-spam-large' }],
+      }),
+    });
+    expect(calls.some((c) => c.method === 'forwardMessage')).toBe(true);
+  });
   it('rate limits trusted users and pauses all incoming messages', async () => {
     await verified();
     await env.DB.prepare('UPDATE users SET trusted=1 WHERE id=?').bind(userId).run();

@@ -1,8 +1,10 @@
 import initialSchema from '../../migrations/0001_initial.sql';
 import challengeMessagesSchema from '../../migrations/0002_challenge_messages.sql';
+import blockedMediaSchema from '../../migrations/0003_blocked_media.sql';
 
 const initialMigration = '0001_initial.sql';
 const challengeMessagesMigration = '0002_challenge_messages.sql';
+const blockedMediaMigration = '0003_blocked_media.sql';
 // Cache completed work only. Sharing in-flight D1 promises across requests can
 // cause Workers cross-request I/O errors, and a failure must remain retryable.
 const ready = new WeakSet<D1Database>();
@@ -63,6 +65,19 @@ export async function ensureDatabase(db: D1Database | undefined): Promise<void> 
         db
           .prepare('INSERT OR IGNORE INTO d1_migrations(name) VALUES(?)')
           .bind(challengeMessagesMigration),
+      ]);
+    }
+    const hasBlockedMedia = await db
+      .prepare('SELECT name FROM d1_migrations WHERE name=?')
+      .bind(blockedMediaMigration)
+      .first();
+    if (!hasBlockedMedia) {
+      // Same explicit allowlist treatment as 0002: one idempotent CREATE TABLE.
+      await db.batch([
+        db.prepare(blockedMediaSchema),
+        db
+          .prepare('INSERT OR IGNORE INTO d1_migrations(name) VALUES(?)')
+          .bind(blockedMediaMigration),
       ]);
     }
     ready.add(db);

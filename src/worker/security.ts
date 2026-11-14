@@ -1,4 +1,4 @@
-import type { Env } from './types';
+import type { Env, Message } from './types';
 const encoder = new TextEncoder();
 export const now = () => Math.floor(Date.now() / 1000);
 export function randomToken(bytes = 24): string {
@@ -92,7 +92,54 @@ export function messageKind(message: Record<string, unknown>): string {
       'venue',
       'poll',
       'dice',
+      'checklist',
     ].find((k) => message[k] !== undefined) || 'other'
+  );
+}
+// All human-readable text a message carries. Checklist messages keep their
+// wording in checklist.title / checklist.tasks[].text while text and caption
+// stay empty, so a filter (or a log) that only reads text/caption sees a
+// blank message and lets the ad through.
+export function messageText(message: Message): string {
+  const parts = [message.text || '', message.caption || ''];
+  if (message.checklist) {
+    parts.push(message.checklist.title || '');
+    for (const task of message.checklist.tasks || []) parts.push(task.text || '');
+  }
+  return parts.filter(Boolean).join('\n');
+}
+// Stable per-file fingerprints. file_unique_id is the same for a forwarded
+// copy, so one spam image can be recognised no matter which account resends
+// it. A photo arrives in several sizes; collect every size's id.
+export function mediaUniqueIds(message: Message): string[] {
+  const ids: string[] = [];
+  for (const size of message.photo || []) if (size.file_unique_id) ids.push(size.file_unique_id);
+  for (const kind of [
+    'video',
+    'animation',
+    'audio',
+    'document',
+    'voice',
+    'sticker',
+    'video_note',
+  ] as const) {
+    const file = message[kind];
+    if (file?.file_unique_id) ids.push(file.file_unique_id);
+  }
+  return [...new Set(ids)];
+}
+export function hasUrlButton(message: Message): boolean {
+  return (message.reply_markup?.inline_keyboard || []).some((row) =>
+    row.some((button) => typeof button.url === 'string' && button.url.length > 0),
+  );
+}
+export function isForwarded(message: Message): boolean {
+  return Boolean(
+    message.forward_origin ||
+    message.forward_from ||
+    message.forward_from_chat ||
+    message.forward_sender_name ||
+    message.forward_date,
   );
 }
 export function dayStart(at: number, offsetMinutes: number): number {

@@ -13,6 +13,22 @@ export interface TgUser {
   last_name?: string;
   username?: string;
 }
+export interface MediaFile {
+  file_id: string;
+  file_unique_id?: string;
+  file_name?: string;
+  emoji?: string;
+}
+export interface ChecklistTask {
+  id: number;
+  text: string;
+  text_entities?: Record<string, unknown>[];
+}
+export interface InlineButton {
+  text: string;
+  url?: string;
+  callback_data?: string;
+}
 export interface Message {
   message_id: number;
   chat: { id: number; type: string };
@@ -24,18 +40,30 @@ export interface Message {
   caption_entities?: Record<string, unknown>[];
   reply_to_message?: Message;
   media_group_id?: string;
-  photo?: { file_id: string }[];
-  video?: { file_id: string };
-  animation?: { file_id: string };
-  audio?: { file_id: string };
-  document?: { file_id: string; file_name?: string };
-  voice?: { file_id: string };
-  sticker?: { file_id: string; emoji?: string };
-  video_note?: { file_id: string };
+  photo?: MediaFile[];
+  video?: MediaFile;
+  animation?: MediaFile;
+  audio?: MediaFile;
+  document?: MediaFile;
+  voice?: MediaFile;
+  sticker?: MediaFile;
+  video_note?: MediaFile;
   contact?: unknown;
   location?: unknown;
   poll?: unknown;
   dice?: unknown;
+  // Checklist ("核对清单") messages carry their text here, not in text/caption.
+  checklist?: { title: string; title_entities?: Record<string, unknown>[]; tasks: ChecklistTask[] };
+  // Inline keyboards can only be attached by a bot (e.g. a @PostBot post), never
+  // by a human typing in a private chat. A URL button is an ad's contact link.
+  reply_markup?: { inline_keyboard?: InlineButton[][] };
+  // Forward metadata: present when the sender forwarded an existing message/post.
+  forward_origin?: unknown;
+  forward_from?: TgUser;
+  forward_from_chat?: unknown;
+  forward_sender_name?: string;
+  forward_date?: number;
+  via_bot?: TgUser;
   [key: string]: unknown;
 }
 export interface Callback {
