@@ -570,7 +570,13 @@ export async function handleUpdate(env: Env, update: Update, origin: string): Pr
           user.id,
           '你已通过验证，可以直接发送留言。可引用消息发送 /react 👍 回应，/react clear 撤销。私聊长按点赞无法自动同步。',
         );
-      else await issueChallenge(ctx, user);
+      else if (command === '/help')
+        await sendText(
+          env,
+          user.id,
+          '你尚未完成验证，暂时无法发送留言。发送 /start 或 /verify 获取验证题，完成验证后请重新发送留言。',
+        );
+      else await issueChallenge(ctx, user, true);
       return;
     }
     const reason = await filterContent(ctx, user, message);

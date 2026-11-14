@@ -788,6 +788,29 @@ describe('verification and anti-spam', () => {
     await webhook({ message: msg(userId, '/verify') });
     expect(await env.DB.prepare('SELECT * FROM challenges').first()).toBeNull();
   });
+  it('reissues a fresh challenge when /verify is sent again before answering', async () => {
+    await webhook({ message: msg(userId, '/verify') });
+    const first = (await env.DB.prepare('SELECT * FROM challenges').first<Challenge>())!;
+    calls = [];
+    await webhook({ message: msg(userId, '/verify') });
+    const second = (await env.DB.prepare('SELECT * FROM challenges').first<Challenge>())!;
+    expect(second.id).not.toBe(first.id);
+    expect(
+      calls.filter((c) => c.method === 'sendMessage' && c.body.reply_markup).length,
+    ).toBeGreaterThan(0);
+    await callback(userId, `v:${first.id}:${first.answer}`, 9);
+    expect((await getUser(env, userId))!.verified_until).toBe(0);
+    await callback(userId, `v:${second.id}:${second.answer}`, 10);
+    expect((await getUser(env, userId))!.verified_until).toBeGreaterThan(now());
+  });
+  it('answers /help from an unverified user with guidance instead of a challenge', async () => {
+    await webhook({ message: msg(userId, '/help') });
+    expect(await env.DB.prepare('SELECT * FROM challenges').first()).toBeNull();
+    const reply = calls.find((c) => c.method === 'sendMessage')!.body;
+    expect(reply.text).toContain('/start');
+    expect(reply.text).toContain('/verify');
+    expect(reply.reply_markup).toBeUndefined();
+  });
   it('does not allow an expired native challenge', async () => {
     await webhook({ message: msg(userId, '/verify') });
     const challenge = (await env.DB.prepare('SELECT * FROM challenges').first<Challenge>())!;

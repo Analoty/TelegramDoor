@@ -7,7 +7,7 @@ import { sendText, telegram, TelegramError } from './telegram';
 export const verificationSuccessText =
   '✅ 验证通过\n\n现在可以发送留言了。验证前的消息未转发，请重新发送。';
 
-export async function issueChallenge(ctx: BotContext, user: Person): Promise<void> {
+export async function issueChallenge(ctx: BotContext, user: Person, force = false): Promise<void> {
   const { env, settings } = ctx,
     at = now();
   if (isBanned(user)) return;
@@ -26,9 +26,13 @@ export async function issueChallenge(ctx: BotContext, user: Person): Promise<voi
   const existing = await env.DB.prepare('SELECT * FROM challenges WHERE user_id=?')
     .bind(user.id)
     .first<Challenge>();
-  if (existing && existing.expires_at > at && existing.kind === settings.verification) {
+  if (!force && existing && existing.expires_at > at && existing.kind === settings.verification) {
     if (await takeRate(env, `verify-notice:${user.id}`, 1, 60))
-      await sendText(env, user.id, '请完成上方的验证。验证后请重新发送刚才的留言。');
+      await sendText(
+        env,
+        user.id,
+        '请完成上方的验证。验证后请重新发送刚才的留言。若题目消息已删除，请发送 /verify 重新获取。',
+      );
     return;
   }
   if (!(await takeRate(env, `challenge:${user.id}`, 3, 60))) return;
