@@ -13,22 +13,44 @@ import {
 } from './security';
 import {
   blockMedia,
+  blockMediaEntries,
   changeUser,
   findLink,
   getSettings,
   getUser,
+  getUserMedia,
   isBlockedMedia,
   logEvent,
+  recordUserMedia,
   setValue,
   takeRate,
   touchUser,
   unblockMedia,
+  unblockMediaByUser,
 } from './store';
 import { issueChallenge, nativeVerify, updateChallengeMessage } from './verification';
 import { sendText, telegram, TelegramError } from './telegram';
 
-const help = `TelegramDoor 使用说明\n\n引用机器人转发给你的访客消息，输入回复，即可发给对应访客。未引用访客消息的普通消息会被静默忽略；命令照常处理。\n\n/ban [用户ID] [1h/1d/7d] [原因] — 封禁（可回复消息）\n/unban [用户ID] — 解封\n/trust [用户ID] — 加入白名单\n/untrust [用户ID] — 移出白名单\n/reset [用户ID] — 要求重新验证\n/who [用户ID] — 查看用户\n/blockmedia — 回复一条访客媒体消息，拉黑它的文件指纹（同一文件换号重发也会被拦；回复媒体消息发送 /ban 时会自动附带拉黑）\n/unblockmedia — 回复一条媒体消息，撤销它的文件指纹拉黑\n/react 👍 — 回复消息添加回应\n/react clear — 撤销回应\n/stats — 最近24小时统计\n/pause — 暂停接收\n/resume — 恢复接收\n\n双方都可引用消息发送 /react 表情。私聊长按产生的原生表情事件不会推送给机器人，无法自动同步。`;
+const help = `TelegramDoor 使用说明\n\n引用机器人转发给你的访客消息，输入回复，即可发给对应访客。未引用访客消息的普通消息会被静默忽略；命令照常处理。\n\n/ban [用户ID] [1h/1d/7d] [原因] — 封禁（可回复消息）；封禁同时拉黑该用户发过的所有媒体文件，不必另发 /blockmedia\n/unban [用户ID] — 解封（同时解除该用户的媒体拉黑）\n/trust [用户ID] — 加入白名单\n/untrust [用户ID] — 移出白名单\n/reset [用户ID] — 要求重新验证\n/who [用户ID] — 查看用户\n/blockmedia — （可选）只拉黑某个文件、不封人时用：回复一条访客媒体消息，拉黑它的文件指纹\n/unblockmedia — 回复一条媒体消息，撤销它的文件指纹拉黑\n/react 👍 — 回复消息添加回应\n/react clear — 撤销回应\n/stats — 最近24小时统计\n/pause — 暂停接收\n/resume — 恢复接收\n\n双方都可引用消息发送 /react 表情。私聊长按产生的原生表情事件不会推送给机器人，无法自动同步。`;
 
+// Blacklist every file this user has ever sent (recorded in user_media on
+// arrival), plus the media of an optional extra message (e.g. the message a
+// /ban replies to, which may predate the recording). This is what makes one
+// /ban enough: the user is banned for text, their files are banned for media.
+async function banMediaSweep(ctx: BotContext, userId: string, extra?: Message): Promise<number> {
+  const entries = new Map<string, string>();
+  if (extra) {
+    const kind = messageKind(extra);
+    for (const id of mediaUniqueIds(extra)) entries.set(id, kind);
+  }
+  for (const row of await getUserMedia(ctx.env, userId)) entries.set(row.file_unique_id, row.kind);
+  if (!entries.size) return 0;
+  return blockMediaEntries(
+    ctx.env,
+    [...entries].map(([file_unique_id, kind]) => ({ file_unique_id, kind })),
+    userId,
+  );
+}
 function counterpart(link: Link, chat: string): { chat: string; message: number } {
   return link.source_chat === chat
     ? { chat: link.target_chat, message: link.target_message }
@@ -300,12 +322,14 @@ async function ownerCommand(ctx: BotContext, message: Message): Promise<boolean>
   const action = command.slice(1) as 'ban' | 'unban' | 'trust' | 'untrust' | 'reset';
   const success = await changeUser(env, id, action, args.join(' '), duration);
   let note = '';
-  // Banning by replying to a delivered media message also blacklists that
-  // file, so the same ad cannot simply come back from a fresh account.
-  if (success && command === '/ban' && message.reply_to_message) {
-    const count = await blockMedia(env, message.reply_to_message, id);
+  // One /ban covers both sides: the account is banned for text, and every
+  // file it ever sent (recorded on arrival) is blacklisted for media, so
+  // the same ad cannot simply come back from a fresh account. No separate
+  // /blockmedia is needed; that command stays for media-only blocks.
+  if (success && command === '/ban') {
+    const count = await banMediaSweep(ctx, id, message.reply_to_message);
     if (count) {
-      note = `\n已同时拉黑被回复消息的 ${count} 个媒体指纹，同一文件换号重发会被拦截；误伤可回复该消息发送 /unblockmedia 撤销。`;
+      note = `\n已同时拉黑该用户的 ${count} 个媒体指纹，同一文件换号重发会被拦截。`;
       await logEvent(env, {
         user: id,
         status: 'action',
@@ -313,6 +337,10 @@ async function ownerCommand(ctx: BotContext, message: Message): Promise<boolean>
         detail: `${count} 个媒体指纹`,
       });
     }
+  }
+  if (success && command === '/unban') {
+    const count = await unblockMediaByUser(env, id);
+    if (count) note = `\n已同时解除该用户的 ${count} 个媒体指纹拉黑。`;
   }
   await sendText(
     env,
@@ -356,7 +384,7 @@ async function callback(ctx: BotContext, query: Callback): Promise<void> {
       response = emoji ? `已回应 ${emoji}` : '已撤销回应';
     } else if (userId === env.OWNER_ID && data[0] === 'ban' && validUserId(data[1] || '')) {
       const banned = await changeUser(env, data[1], 'ban', '通过消息按钮封禁');
-      if (banned && query.message) await blockMedia(env, query.message, data[1]);
+      if (banned) await banMediaSweep(ctx, data[1], query.message);
       response = banned ? '已封禁，不再接收该用户消息' : '未找到用户';
     } else if (userId === env.OWNER_ID && data[0] === 'who' && validUserId(data[1] || '')) {
       await sendText(env, env.OWNER_ID, await describeUser(env, data[1]));
@@ -518,6 +546,9 @@ export async function handleUpdate(env: Env, update: Update, origin: string): Pr
     }
   } else {
     user = await touchUser(env, message.from);
+    // Record file fingerprints before any filtering, so a later /ban can
+    // blacklist everything this visitor sent, delivered or blocked alike.
+    await recordUserMedia(env, message, user.id);
     if (isBanned(user)) {
       await blocked(ctx, user, message, 'banned', update.update_id);
       return;

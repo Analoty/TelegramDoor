@@ -102,6 +102,7 @@ describe('deployment database bootstrap', () => {
       { name: '0001_initial.sql' },
       { name: '0002_challenge_messages.sql' },
       { name: '0003_blocked_media.sql' },
+      { name: '0004_user_media.sql' },
     ]);
     expect(
       await env.DB.prepare("SELECT value FROM settings WHERE key='sentinel'").first('value'),
@@ -130,7 +131,7 @@ describe('deployment database bootstrap', () => {
     expect(after.map((r) => r.results)).toEqual(before.map((r) => r.results));
     expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM challenge_messages').first('n')).toBe(0);
     await applyD1Migrations(bindingsEnv.DB, bindingsEnv.TEST_MIGRATIONS);
-    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM d1_migrations').first('n')).toBe(3);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM d1_migrations').first('n')).toBe(4);
   });
 
   it('retries a failed additive migration without marking it applied or losing old data', async () => {
@@ -153,7 +154,7 @@ describe('deployment database bootstrap', () => {
     expect(
       await env.DB.prepare("SELECT value FROM settings WHERE key='sentinel'").first('value'),
     ).toBe('keep');
-    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM d1_migrations').first('n')).toBe(3);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM d1_migrations').first('n')).toBe(4);
   });
 
   it('keeps visitor verification after a cold start against the same database', async () => {
@@ -207,7 +208,7 @@ describe('deployment database bootstrap', () => {
       ensureDatabase(freshBinding()),
     ]);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM d1_migrations').first('count')).toBe(
-      3,
+      4,
     );
     const batch = vi.spyOn(env.DB, 'batch');
     await ensureDatabase(env.DB);
@@ -266,7 +267,7 @@ describe('deployment database bootstrap', () => {
     await waitOnExecutionContext(ctx);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM events').first('count')).toBe(0);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM d1_migrations').first('count')).toBe(
-      3,
+      4,
     );
   });
 });

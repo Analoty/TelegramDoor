@@ -926,7 +926,9 @@ describe('verification and anti-spam', () => {
       await env.DB.prepare('SELECT file_unique_id FROM blocked_media ORDER BY file_unique_id')
         .all()
         .then((r) => r.results.map((row) => (row as { file_unique_id: string }).file_unique_id)),
-    ).toEqual(['uniq-spam-large', 'uniq-spam-small']);
+      // The ban sweeps every file this user sent, including the two attempts
+      // that were blocked earlier (URL-button post and forwarded photo).
+    ).toEqual(['uniq-ad-small', 'uniq-fwd', 'uniq-spam-large', 'uniq-spam-small']);
     // The same file from a different, verified account is now blocked too.
     calls = [];
     await webhook({
@@ -949,6 +951,48 @@ describe('verification and anti-spam', () => {
       message: msg('100002', '', undefined, {
         text: undefined,
         photo: [{ file_id: 'resent-again', file_unique_id: 'uniq-spam-large' }],
+      }),
+    });
+    expect(calls.some((c) => c.method === 'forwardMessage')).toBe(true);
+  });
+  it('bans text and media with a single /ban by user ID, and /unban reverses both', async () => {
+    await verified();
+    await verified('100002');
+    // The user sends a photo (delivered) and a normal text message.
+    await webhook({
+      message: msg(userId, '', undefined, {
+        text: undefined,
+        caption: '看看这个',
+        photo: [{ file_id: 'byid', file_unique_id: 'uniq-byid-1' }],
+      }),
+    });
+    await webhook({ message: msg(userId, '你好') });
+    expect(calls.filter((c) => c.method === 'forwardMessage')).toHaveLength(2);
+    // A single /ban <ID>, with no replied message at all, must also
+    // blacklist the media that user sent earlier.
+    await webhook({ message: msg(env.OWNER_ID, `/ban ${userId} 广告`) });
+    expect((await getUser(env, userId))!.banned_until).toBe(-1);
+    expect(
+      await env.DB.prepare('SELECT file_unique_id FROM blocked_media')
+        .all()
+        .then((r) => r.results.map((row) => (row as { file_unique_id: string }).file_unique_id)),
+    ).toEqual(['uniq-byid-1']);
+    // Another account resending the same file is blocked.
+    calls = [];
+    await webhook({
+      message: msg('100002', '', undefined, {
+        text: undefined,
+        photo: [{ file_id: 'byid-resent', file_unique_id: 'uniq-byid-1' }],
+      }),
+    });
+    expect(calls.some((c) => c.method === 'forwardMessage')).toBe(false);
+    // /unban lifts the account ban and the media blacklist together.
+    await webhook({ message: msg(env.OWNER_ID, `/unban ${userId}`) });
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM blocked_media').first('n')).toBe(0);
+    await webhook({
+      message: msg('100002', '', undefined, {
+        text: undefined,
+        photo: [{ file_id: 'byid-resent-2', file_unique_id: 'uniq-byid-1' }],
       }),
     });
     expect(calls.some((c) => c.method === 'forwardMessage')).toBe(true);

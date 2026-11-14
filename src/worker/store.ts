@@ -113,18 +113,62 @@ export async function logEvent(
     )
     .run();
 }
+export interface MediaEntry {
+  file_unique_id: string;
+  kind: string;
+}
+export async function blockMediaEntries(
+  env: Env,
+  entries: MediaEntry[],
+  sourceUser = '',
+): Promise<number> {
+  const unique = [...new Map(entries.map((e) => [e.file_unique_id, e])).values()].filter(
+    (e) => e.file_unique_id,
+  );
+  if (!unique.length) return 0;
+  await env.DB.batch(
+    unique.map((e) =>
+      env.DB.prepare(
+        'INSERT OR IGNORE INTO blocked_media(file_unique_id,kind,source_user,created_at) VALUES(?,?,?,?)',
+      ).bind(e.file_unique_id, e.kind, sourceUser, now()),
+    ),
+  );
+  return unique.length;
+}
 export async function blockMedia(env: Env, message: Message, sourceUser = ''): Promise<number> {
+  const kind = messageKind(message as unknown as Record<string, unknown>);
+  return blockMediaEntries(
+    env,
+    mediaUniqueIds(message).map((id) => ({ file_unique_id: id, kind })),
+    sourceUser,
+  );
+}
+// Remember every file a visitor sends. Telegram offers no way to look up a
+// user's files later, so this log is what lets a later /ban blacklist all of
+// that user's media in the same action, with no message context at hand.
+export async function recordUserMedia(env: Env, message: Message, userId: string): Promise<void> {
   const ids = mediaUniqueIds(message);
-  if (!ids.length) return 0;
+  if (!ids.length) return;
   const kind = messageKind(message as unknown as Record<string, unknown>);
   await env.DB.batch(
     ids.map((id) =>
       env.DB.prepare(
-        'INSERT OR IGNORE INTO blocked_media(file_unique_id,kind,source_user,created_at) VALUES(?,?,?,?)',
-      ).bind(id, kind, sourceUser, now()),
+        'INSERT OR IGNORE INTO user_media(user_id,file_unique_id,kind,created_at) VALUES(?,?,?,?)',
+      ).bind(userId, id, kind, now()),
     ),
   );
-  return ids.length;
+}
+export async function getUserMedia(env: Env, userId: string): Promise<MediaEntry[]> {
+  const rows = await env.DB.prepare('SELECT file_unique_id,kind FROM user_media WHERE user_id=?')
+    .bind(userId)
+    .all<MediaEntry>();
+  return rows.results;
+}
+export async function unblockMediaByUser(env: Env, userId: string): Promise<number> {
+  const result = await env.DB.prepare('DELETE FROM blocked_media WHERE source_user=?')
+    .bind(userId)
+    .run();
+  return (result.meta as { changes?: number }).changes ?? 0;
 }
 export async function unblockMedia(env: Env, message: Message): Promise<number> {
   const ids = mediaUniqueIds(message);
@@ -201,5 +245,8 @@ export async function cleanup(env: Env): Promise<void> {
       'DELETE FROM rate_limits WHERE key IN (SELECT key FROM rate_limits WHERE expires_at<? LIMIT 5000)',
     ).bind(at),
     env.DB.prepare('DELETE FROM sessions WHERE expires_at<?').bind(at),
+    env.DB.prepare(
+      'DELETE FROM user_media WHERE rowid IN (SELECT rowid FROM user_media WHERE created_at<? LIMIT 2000)',
+    ).bind(cutoff),
   ]);
 }
