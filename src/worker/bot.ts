@@ -81,16 +81,21 @@ export async function filterContent(
   // a bot-made post (e.g. via @PostBot) carries one, and it is the ad's
   // contact link. Block it regardless of the blockLinks setting.
   if (hasUrlButton(message)) return 'url_button';
-  // Media whose wording lives inside the file (image ads, posters) cannot be
-  // keyword-scanned. A forwarded media message is a ready-made post being
-  // redistributed, not a visitor's own message, so it is blocked as a class.
+  // A forwarded message is a ready-made post being redistributed, not the
+  // visitor's own words. Channel ad posts arrive this way (text included),
+  // so forwarded messages are blocked as a class; a genuine visitor can
+  // copy-paste the text, and trusted users are exempt above.
+  if (isForwarded(message)) return 'forwarded';
+  // Nearly every ad that reaches a relay bot ends with an @handle pointing
+  // at the advertiser's bot or channel. A stranger writing to the owner has
+  // no need to mention a third-party username, so mentions are blocked for
+  // non-trusted users. The lookbehind keeps e-mail addresses (name@host)
+  // from matching.
   if (
-    isForwarded(message) &&
-    ['photo', 'video', 'animation', 'document', 'audio', 'voice', 'video_note', 'sticker'].includes(
-      messageKind(message),
-    )
+    entities.some((e) => e.type === 'mention' || e.type === 'text_mention') ||
+    /(?<![\w.])@[a-zA-Z][a-zA-Z0-9_]{4,31}\b/.test(`${text}\n${buttonText}`)
   )
-    return 'forwarded_media';
+    return 'mention';
   if (
     ctx.settings.blockLinks &&
     (/(?:https?:\/\/|www\.|t\.me\/|telegram\.me\/|(?:[a-z0-9-]+\.)+(?:com|net|org|io|xyz|cn|top)\b)/i.test(
@@ -103,13 +108,16 @@ export async function filterContent(
     .filter((e) => e.type === 'text_link')
     .map((e) => String(e.url || ''))
     .join('\n');
-  const normalized = `${text}\n${hiddenUrls}\n${buttonText}`.normalize('NFKC').toLocaleLowerCase();
-  if (
-    ctx.settings.keywords.some((word) =>
-      normalized.includes(word.normalize('NFKC').toLocaleLowerCase()),
-    )
-  )
-    return 'keyword';
+  // Strip spaces, punctuation and symbols before matching so spacing a
+  // keyword out ("快 搜", "快.搜") or decorating it with emoji cannot slip
+  // past the list.
+  const squash = (value: string) =>
+    value
+      .normalize('NFKC')
+      .toLocaleLowerCase()
+      .replace(/[\s\p{P}\p{S}]+/gu, '');
+  const normalized = squash(`${text}\n${hiddenUrls}\n${buttonText}`);
+  if (ctx.settings.keywords.some((word) => normalized.includes(squash(word)))) return 'keyword';
   // Exact-file blacklist: the same image/video/document resent by a new
   // account still carries the same file_unique_id values.
   if (await isBlockedMedia(ctx.env, message)) return 'blocked_media';
@@ -131,6 +139,28 @@ async function blocked(
     message,
     storeContent: ctx.settings.storeContent,
   });
+  // Ad scripts split one pitch across several short messages so that only
+  // one or two lines trip a filter and the filler lines still land. Two
+  // ad-signal hits within a day therefore mute the account for a week,
+  // which stops the rest of the script; a single accidental hit only loses
+  // that one message. The owner can lift the mute early with /unban.
+  const adSignals = ['keyword', 'mention', 'links', 'url_button', 'forwarded', 'blocked_media'];
+  if (adSignals.includes(reason) && !(await takeRate(ctx.env, `ad-strike:${user.id}`, 1, 86400))) {
+    // Mute directly instead of changeUser('ban') so the visitor's
+    // verification survives: after the week (or an early /unban) they can
+    // write again without re-verifying.
+    await ctx.env.DB.prepare(
+      'UPDATE users SET banned_until=?,ban_reason=? WHERE id=? AND trusted=0',
+    )
+      .bind(now() + 7 * 86400, `auto: repeated ad signals (${reason})`, user.id)
+      .run();
+    await logEvent(ctx.env, {
+      user: user.id,
+      status: 'action',
+      reason: 'ban',
+      detail: `auto: repeated ad signals (${reason})`,
+    });
+  }
   if (reason === 'unverified') await issueChallenge(ctx, user);
   else if (reason !== 'banned' && (await takeRate(ctx.env, `blocked-notice:${user.id}`, 1, 60))) {
     const notices: Record<string, string> = {
@@ -139,7 +169,8 @@ async function blocked(
       links: '当前不接受包含链接的留言。',
       keyword: '这条留言未通过过滤，请调整内容后重试。',
       url_button: '这条留言未通过过滤，请调整内容后重试。',
-      forwarded_media: '这条留言未通过过滤，请调整内容后重试。',
+      forwarded: '这条留言未通过过滤，请调整内容后重试。',
+      mention: '这条留言未通过过滤，请调整内容后重试。',
       blocked_media: '这条留言未通过过滤，请调整内容后重试。',
       cooldown: '验证尝试过多，请稍后重新验证。',
     };

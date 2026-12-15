@@ -57,6 +57,8 @@ export const reasonLabels: Record<string, string> = {
   keyword: '命中关键词',
   url_button: '带外链按钮',
   forwarded_media: '转发媒体',
+  forwarded: '转发消息',
+  mention: '带 @ 引流',
   blocked_media: '已拉黑的媒体',
   paused: '暂停接收',
   cooldown: '验证冷却中',

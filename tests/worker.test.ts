@@ -618,6 +618,9 @@ describe('webhook delivery and mapping', () => {
   });
   it('uses the actual visitor identity for /who, replies and bans even with a different forward origin', async () => {
     await verified();
+    // Forwarded messages from strangers are blocked as ads; a trusted
+    // visitor may still forward, and identity must stay the visitor's.
+    await env.DB.prepare('UPDATE users SET trusted=1 WHERE id=?').bind(userId).run();
     await webhook({
       message: msg(userId, '转发别人的内容', 50, {
         forward_origin: {
@@ -879,7 +882,7 @@ describe('verification and anti-spam', () => {
     expect(calls.some((c) => c.method === 'forwardMessage' || c.method === 'copyMessage')).toBe(
       false,
     );
-    await env.DB.prepare('UPDATE users SET trusted=1 WHERE id=?').bind(userId).run();
+    await env.DB.prepare('UPDATE users SET trusted=1,banned_until=0 WHERE id=?').bind(userId).run();
     await webhook({ message: msg(userId, 'SPAM https://example.com') });
     expect(calls.some((c) => c.method === 'forwardMessage')).toBe(true);
   });
@@ -919,6 +922,11 @@ describe('verification and anti-spam', () => {
     expect(calls.some((c) => c.method === 'forwardMessage' || c.method === 'copyMessage')).toBe(
       false,
     );
+    // Two ad-signal hits auto-muted the account; the owner lifts it to
+    // continue testing normal delivery.
+    expect((await getUser(env, userId))!.banned_until).toBeGreaterThan(now());
+    await webhook({ message: msg(env.OWNER_ID, `/unban ${userId}`) });
+    calls = [];
     // A photo sent directly is still delivered.
     const photo = msg(userId, '', undefined, {
       text: undefined,
@@ -977,6 +985,42 @@ describe('verification and anti-spam', () => {
       }),
     });
     expect(calls.some((c) => c.method === 'forwardMessage')).toBe(true);
+  });
+  it('stops split-message ad scripts, @mentions and forwarded text', async () => {
+    await verified();
+    await verified('100002');
+    await verified('100003');
+    await config({ keywords: ['极搜', '快搜'] });
+    // One pitch split across short lines: only the keyword and @mention
+    // lines trip a filter, the filler lines are meant to land.
+    await webhook({ message: msg(userId, '极搜都跑路了') });
+    await webhook({ message: msg(userId, '来试试这个') });
+    await webhook({
+      message: msg(userId, '乐搜搜索 @wykv3gmlgsui', undefined, {
+        entities: [{ type: 'mention', offset: 5, length: 13 }],
+      }),
+    });
+    await webhook({ message: msg(userId, '你绝逼没用过这么好用的') });
+    await webhook({ message: msg(userId, '我擦还在忙？') });
+    // Only the first filler line landed; the second ad signal muted the
+    // account for a week and the rest of the script was dropped.
+    expect(calls.filter((c) => c.method === 'forwardMessage')).toHaveLength(1);
+    const mutedUntil = (await getUser(env, userId))!.banned_until;
+    expect(mutedUntil).toBeGreaterThan(now() + 6 * 86400);
+    expect(mutedUntil).toBeLessThan(now() + 8 * 86400);
+    // Forwarded channel text and a spaced-out keyword are blocked too.
+    calls = [];
+    await webhook({
+      message: msg('100002', '针孔摄像头 双向联系', undefined, {
+        forward_origin: { type: 'channel' },
+        forward_date: 1760000000,
+      }),
+    });
+    await webhook({ message: msg('100002', '快 搜 中文搜索') });
+    expect(calls.some((c) => c.method === 'forwardMessage')).toBe(false);
+    // An e-mail address is not an @mention and still gets through.
+    await webhook({ message: msg('100003', '我的邮箱是 kang@example.com') });
+    expect(calls.filter((c) => c.method === 'forwardMessage')).toHaveLength(1);
   });
   it('bans text and media with a single /ban by user ID, and /unban reverses both', async () => {
     await verified();
